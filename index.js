@@ -58,13 +58,83 @@ const PACK_ICONS = {
 };
 
 // Iconos específicos para los sobres en la tienda (utilizan los mismos de PACK_ICONS)
+// stockMin/stockMax: cada hora la tienda se reabastece con una cantidad al azar entre esos límites.
+// Un sobre sin cartas registradas en su rango no aparece en la tienda.
 const shopPacks = [
-  { id: "mythic", icon: PACK_ICONS.mythic, name: "Mythic Pack", minOvr: 99, maxOvr: 110, price: 5000000, description: "Contains cards between 99 - 110 OVR.", stock: 3 },
-  { id: "legendary", icon: PACK_ICONS.legendary, name: "Legendary Pack", minOvr: 90, maxOvr: 98, price: 2000000, description: "Contains cards between 90 - 98 OVR.", stock: 5 },
-  { id: "epic", icon: PACK_ICONS.epic, name: "Epic Pack", minOvr: 83, maxOvr: 89, price: 800000, description: "Contains cards between 83 - 89 OVR.", stock: 10 },
-  { id: "rare", icon: PACK_ICONS.rare, name: "Rare Pack", minOvr: 75, maxOvr: 82, price: 300000, description: "Contains cards between 75 - 82 OVR.", stock: 15 },
-  { id: "common", icon: PACK_ICONS.common, name: "Common Pack", minOvr: 65, maxOvr: 74, price: 100000, description: "Contains cards between 65 - 74 OVR.", stock: 25 },
+  { id: "mythic", icon: PACK_ICONS.mythic, name: "Mythic Pack", minOvr: 99, maxOvr: 110, price: 5000000, description: "Contains cards between 99 - 110 OVR.", stockMin: 0, stockMax: 1 },
+  { id: "legendary", icon: PACK_ICONS.legendary, name: "Legendary Pack", minOvr: 90, maxOvr: 98, price: 2000000, description: "Contains cards between 90 - 98 OVR.", stockMin: 1, stockMax: 2 },
+  { id: "epic", icon: PACK_ICONS.epic, name: "Epic Pack", minOvr: 83, maxOvr: 89, price: 800000, description: "Contains cards between 83 - 89 OVR.", stockMin: 2, stockMax: 5 },
+  { id: "rare", icon: PACK_ICONS.rare, name: "Rare Pack", minOvr: 75, maxOvr: 82, price: 300000, description: "Contains cards between 75 - 82 OVR.", stockMin: 4, stockMax: 10 },
+  { id: "common", icon: PACK_ICONS.common, name: "Common Pack", minOvr: 65, maxOvr: 74, price: 100000, description: "Contains cards between 65 - 74 OVR.", stockMin: 8, stockMax: 20 },
 ];
+
+// ---------- Stock de la tienda (se guarda en la base de datos, rota cada hora) ----------
+db.exec(`
+  CREATE TABLE IF NOT EXISTS shop_stock (
+    pack_id TEXT PRIMARY KEY,
+    stock INTEGER NOT NULL,
+    rotation INTEGER NOT NULL
+  )
+`);
+
+const SHOP_ROTATION_MS = 60 * 60 * 1000;
+const currentRotation = () => Math.floor(Date.now() / SHOP_ROTATION_MS);
+const randInt = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
+
+function packHasCards(pack) {
+  return db.prepare("SELECT COUNT(*) AS n FROM cards WHERE overall BETWEEN ? AND ?").get(pack.minOvr, pack.maxOvr).n > 0;
+}
+
+// Devuelve los sobres disponibles con su stock de esta hora (los crea si cambió la hora)
+function getShopStock() {
+  const rotation = currentRotation();
+  const getRow = db.prepare("SELECT * FROM shop_stock WHERE pack_id = ?");
+  const upsert = db.prepare(
+    "INSERT INTO shop_stock (pack_id, stock, rotation) VALUES (?, ?, ?) ON CONFLICT(pack_id) DO UPDATE SET stock = excluded.stock, rotation = excluded.rotation"
+  );
+  const result = [];
+  for (const pack of shopPacks) {
+    if (!packHasCards(pack)) continue;
+    let row = getRow.get(pack.id);
+    if (!row || row.rotation !== rotation) {
+      const stock = randInt(pack.stockMin, pack.stockMax);
+      upsert.run(pack.id, stock, rotation);
+      row = { pack_id: pack.id, stock, rotation };
+    }
+    result.push({ ...pack, stock: row.stock });
+  }
+  return result;
+}
+
+// Compra atómica: descuenta stock y monedas y entrega la carta en una sola transacción
+const buyPackTx = db.transaction((userId, pack) => {
+  const rotation = currentRotation();
+  const row = db.prepare("SELECT * FROM shop_stock WHERE pack_id = ?").get(pack.id);
+  if (!row || row.rotation !== rotation || row.stock <= 0) return { error: "soldout" };
+  const user = db.prepare("SELECT coins FROM users WHERE user_id = ?").get(userId);
+  if (!user || user.coins < pack.price) return { error: "coins", coins: user ? user.coins : 0 };
+  const cards = db.prepare("SELECT * FROM cards WHERE overall BETWEEN ? AND ?").all(pack.minOvr, pack.maxOvr);
+  if (cards.length === 0) return { error: "nocards" };
+  // las cartas más bajas del rango salen más seguido que las más altas
+  const weights = cards.map((c) => Math.pow(0.82, c.overall - pack.minOvr));
+  let r = Math.random() * weights.reduce((a, b) => a + b, 0);
+  let card = cards[cards.length - 1];
+  for (let i = 0; i < cards.length; i++) {
+    if (r < weights[i]) { card = cards[i]; break; }
+    r -= weights[i];
+  }
+  db.prepare("UPDATE shop_stock SET stock = stock - 1 WHERE pack_id = ?").run(pack.id);
+  db.prepare("UPDATE users SET coins = coins - ? WHERE user_id = ?").run(pack.price, userId);
+  db.prepare("INSERT INTO inventory (user_id, card_id) VALUES (?, ?)").run(userId, card.card_id);
+  return { card, stockLeft: row.stock - 1, coinsLeft: user.coins - pack.price };
+});
+
+// ---------- Economía ----------
+const CLAIM_COOLDOWN_MS = 30 * 60 * 1000;             // /claim cada 30 minutos
+const MATCH_REWARD = { win: 75000, draw: 30000, loss: 10000 };
+const MATCH_REWARD_COOLDOWN_MS = 10 * 60 * 1000;      // recompensa de partido cada 10 minutos
+const lastMatchReward = new Map();
+const playersInMatch = new Set();                     // evita partidos simultáneos del mismo usuario
 
 function getPackIconByOvr(ovr) {
   if (ovr >= 99) return PACK_ICONS.mythic;
@@ -72,37 +142,6 @@ function getPackIconByOvr(ovr) {
   if (ovr >= 83) return PACK_ICONS.epic;
   if (ovr >= 75) return PACK_ICONS.rare;
   return PACK_ICONS.common;
-}
-
-// Sistema de efectos para Pasivas y Ultimates
-const SKILL_EFFECTS = {
-  // Pasivas
-  "Sniper": { sho: 10, pas: 0, dri: 0, def: 0, giq: 5, aer: 0 },
-  "Wall": { sho: 0, pas: 0, dri: 0, def: 15, giq: 0, aer: 10 },
-  "Playmaker": { sho: 0, pas: 15, dri: 10, def: 0, giq: 5, aer: 0 },
-  "Speedster": { sho: 5, pas: 0, dri: 15, def: 0, giq: 0, aer: 0 },
-
-  // Ultimates
-  "Thunder Strike": { sho: 25, pas: 0, dri: 0, def: 0, giq: 10, aer: 0, pos: ["cf", "lf", "rf"], type: "shoot" },
-  "Iron Defense": { sho: 0, pas: 0, dri: 0, def: 30, giq: 0, aer: 15, pos: ["lb", "rb"], type: "defense" },
-  "Golden Pass": { sho: 0, pas: 30, dri: 10, def: 0, giq: 10, aer: 0, pos: ["cm"], type: "pass" },
-  "Stomp Dribbler": { sho: 0, pas: 0, dri: 25, def: 0, giq: 5, aer: 0, pos: ["cm", "lf", "rf", "cf"], type: "dribble" },
-  "Acrobatic Save": { sho: 0, pas: 0, dri: 0, def: 25, giq: 15, aer: 25, pos: ["gk"], type: "save" }
-};
-
-function getEffectiveStat(player, statName) {
-  if (!player) return 50;
-  let baseValue = player[statName] || 50;
-
-  if (player.passive && SKILL_EFFECTS[player.passive]) {
-    baseValue += SKILL_EFFECTS[player.passive][statName] || 0;
-  }
-
-  if (player.ultimate && SKILL_EFFECTS[player.ultimate]) {
-    baseValue += SKILL_EFFECTS[player.ultimate][statName] || 0;
-  }
-
-  return baseValue;
 }
 
 const client = new Client({
@@ -217,14 +256,16 @@ client.once("ready", async () => {
   }
 });
 
+// Centro de cada carta en pitch.png (1485x835). Simétrico respecto al centro de la cancha (x = 757).
+// scale = tamaño de la imagen de carta (1024 px) en la cancha; un poco más chicas al fondo por la perspectiva.
 const POSITIONS_MAP = {
-  gk_id: { x: 755, y: 650, width: 260, height: 265 },
-  lb_id: { x: 480, y: 500, width: 260, height: 265 },
-  rb_id: { x: 1000, y: 500, width: 260, height: 265 },
-  cm_id: { x: 755, y: 350, width: 260, height: 265 },
-  lf_id: { x: 500, y: 150, width: 260, height: 265 },
-  cf_id: { x: 755, y: 100, width: 260, height: 265 },
-  rf_id: { x: 1060, y: 150, width: 260, height: 265 },
+  cf_id: { x: 757, y: 138, scale: 0.27 },
+  lf_id: { x: 427, y: 182, scale: 0.27 },
+  rf_id: { x: 1087, y: 182, scale: 0.27 },
+  cm_id: { x: 757, y: 378, scale: 0.285 },
+  lb_id: { x: 472, y: 515, scale: 0.30 },
+  rb_id: { x: 1042, y: 515, scale: 0.30 },
+  gk_id: { x: 757, y: 648, scale: 0.31 },
 };
 
 const POS_TO_COLUMN = {
@@ -334,18 +375,21 @@ client.on("interactionCreate", async (interaction) => {
 
     if (interaction.commandName === "shop" && focusedOption.name === "buy") {
       const focusedValue = focusedOption.value.toLowerCase();
-      const filtered = shopPacks.filter(
-        (p) =>
-          p.id.toLowerCase().includes(focusedValue) ||
-          p.name.toLowerCase().includes(focusedValue)
-      );
-
-      return await interaction.respond(
-        filtered.map((p) => ({
-          name: `${p.id.toUpperCase()} - ${formatPrice(p.price)} Coins`,
-          value: p.id,
-        }))
-      );
+      try {
+        const filtered = getShopStock().filter(
+          (p) =>
+            p.id.toLowerCase().includes(focusedValue) ||
+            p.name.toLowerCase().includes(focusedValue)
+        );
+        return await interaction.respond(
+          filtered.map((p) => ({
+            name: `${p.id.toUpperCase()} - ${formatPrice(p.price)} Coins - ${p.stock > 0 ? `${p.stock} left` : "SOLD OUT"}`,
+            value: p.id,
+          }))
+        );
+      } catch (error) {
+        console.error("Error in autocomplete for /shop:", error);
+      }
     }
 
     return;
@@ -370,7 +414,6 @@ client.on("interactionCreate", async (interaction) => {
       }
 
       const monedaIcon = "<:moneda:1545283928515022909>";
-      const habilities = "<:estrella:1545228638822203412>";
       const categoryStarsDisplay = getCategoryStars(card.category);
       const packIcon = getPackIconByOvr(card.overall);
 
@@ -382,8 +425,6 @@ client.on("interactionCreate", async (interaction) => {
           { name: "OVR", value: `\`${card.overall}\``, inline: true },
           { name: "Rarity", value: `\`${card.rarity ? card.rarity.toUpperCase() : "N/A"}\``, inline: true },
           { name: "Category", value: `${categoryStarsDisplay}`, inline: true },
-          { name: `${habilities}Passive`, value: `\`${card.passive || "None"}\``, inline: false },
-          { name: `${habilities}Ultimate`, value: `\`${card.ultimate || "None"}\``, inline: false },
           {
             name: "Market Value",
             value: `${monedaIcon} \`${formatPrice(card.price)}\``,
@@ -491,15 +532,18 @@ client.on("interactionCreate", async (interaction) => {
                 try {
                   const cardImg = await safeLoadImage(cardImgSrc);
 
-                  const drawX = coords.x - coords.width / 2;
-                  const drawY = coords.y - coords.height / 2;
-                  ctx.drawImage(
-                    cardImg,
-                    drawX,
-                    drawY,
-                    coords.width,
-                    coords.height
-                  );
+                  // La carta ocupa el centro del png (x 50%, y 52%): se ancla ahí para que quede alineada.
+                  const drawW = cardImg.width * coords.scale;
+                  const drawH = cardImg.height * coords.scale;
+                  const drawX = coords.x - drawW * 0.5;
+                  const drawY = coords.y - drawH * 0.52;
+                  ctx.save();
+                  ctx.shadowColor = "rgba(0, 0, 0, 0.55)"; // sombra para que la carta "salga" de la cancha
+                  ctx.shadowBlur = 28;
+                  ctx.shadowOffsetX = 8;
+                  ctx.shadowOffsetY = 16;
+                  ctx.drawImage(cardImg, drawX, drawY, drawW, drawH);
+                  ctx.restore();
                 } catch (imgErr) {
                   console.error(
                     `❌ Error loading image for card "${card.name}" (ID: ${card.card_id}, SRC: "${cardImgSrc}"):`,
@@ -616,13 +660,30 @@ client.on("interactionCreate", async (interaction) => {
       user = { user_id: userId, last_claim: 0 };
     }
 
-    const rand = Math.random() * 100;
-    let minOvr = 65, maxOvr = 74;
+    const nextClaim = (user.last_claim || 0) + CLAIM_COOLDOWN_MS;
+    if (now < nextClaim) {
+      return interaction.editReply({
+        content: `⏳ You already claimed a card. Next claim <t:${Math.floor(nextClaim / 1000)}:R>.`,
+      });
+    }
 
-    if (rand > 98) { minOvr = 99; maxOvr = 110; }
-    else if (rand > 90) { minOvr = 90; maxOvr = 98; }
-    else if (rand > 70) { minOvr = 83; maxOvr = 89; }
-    else if (rand > 40) { minOvr = 75; maxOvr = 82; }
+    // probabilidades por rareza; si un rango no tiene cartas se pasa al siguiente que sí tenga
+    const tiers = [
+      { min: 99, max: 110, chance: 0.5 },
+      { min: 90, max: 98, chance: 2.5 },
+      { min: 83, max: 89, chance: 12 },
+      { min: 75, max: 82, chance: 35 },
+      { min: 65, max: 74, chance: 50 },
+    ].filter((tier) => db.prepare("SELECT COUNT(*) AS n FROM cards WHERE overall BETWEEN ? AND ?").get(tier.min, tier.max).n > 0);
+
+    let minOvr = 65, maxOvr = 74;
+    if (tiers.length > 0) {
+      let roll = Math.random() * tiers.reduce((s, tier) => s + tier.chance, 0);
+      for (const tier of tiers) {
+        if (roll < tier.chance) { minOvr = tier.min; maxOvr = tier.max; break; }
+        roll -= tier.chance;
+      }
+    }
 
     let availableCards = db
       .prepare("SELECT * FROM cards WHERE overall BETWEEN ? AND ?")
@@ -645,7 +706,6 @@ client.on("interactionCreate", async (interaction) => {
 
     const llamas = "<a:llamas:1545239096220192798>";
     const monedaIcon = "<:moneda:1545283928515022909>";
-    const habilities = "<:estrella:1545228638822203412>";
     const categoryStarsDisplay = getCategoryStars(card.category);
     
     const packIcon = getPackIconByOvr(card.overall);
@@ -658,8 +718,6 @@ client.on("interactionCreate", async (interaction) => {
         { name: "OVR", value: `\`${card.overall}\``, inline: true },
         { name: "Rarity", value: `\`${card.rarity ? card.rarity.toUpperCase() : "N/A"}\``, inline: true },
         { name: "Category", value: `${categoryStarsDisplay}`, inline: true },
-        { name: `${habilities}Passive`, value: `\`${card.passive || "None"}\``, inline: false },
-        { name: `${habilities}Ultimate`, value: `\`${card.ultimate || "None"}\``, inline: false },
         {
           name: "Market Value",
           value: `${monedaIcon} \`${formatPrice(card.price)}\``,
@@ -917,107 +975,88 @@ client.on("interactionCreate", async (interaction) => {
       });
     }
 
+    if (playersInMatch.has(homeUser.id) || playersInMatch.has(awayUser.id)) {
+      return interaction.reply({
+        content: "❌ One of the managers is already playing a match. Wait until it finishes.",
+        flags: 64,
+      });
+    }
+
     try {
       await interaction.deferReply();
     } catch (e) {
       return;
     }
 
-    const getStat = (player, stat) => {
-      if (!player) return 0;
-      let baseStat = getEffectiveStat(player, stat);
+    playersInMatch.add(homeUser.id);
+    playersInMatch.add(awayUser.id);
 
-      if (player.passive) {
-        const passiveConfig = SKILL_EFFECTS[player.passive];
-        if (passiveConfig && passiveConfig.stats && passiveConfig.stats[stat]) {
-          baseStat += passiveConfig.stats[stat];
-        }
+    const getStat = (player, stat) => (player ? player[stat] || 50 : 0);
+
+    const getOverall = (player) => (player ? player.overall || 50 : 50);
+
+    // =====================================================================
+    //  SIMULACIÓN POR JUGADAS (todas las stats cuentan, sin habilidades especiales)
+    //  Cada ataque es una cadena de duelos: posesión -> progresión (DRI vs DEF)
+    //  -> creación (PAS) -> remate (SHO o AER de cabeza) -> bloqueo -> portero.
+    //  Cada duelo compara las stats de los dos jugadores con una curva logística:
+    //  14 puntos de diferencia ≈ +23% de probabilidad a favor del mejor (siempre hay sorpresas).
+    // =====================================================================
+    const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+    const rnd = (spread) => (Math.random() * 2 - 1) * spread;
+    const EMPTY = 40; // un puesto vacío juega como un jugador muy flojo
+
+    // Calidad de un jugador para una acción, mezclando stats con pesos (0 si no hay jugador)
+    const quality = (player, weights) => {
+      if (!player) return EMPTY;
+      let q = 0;
+      let tot = 0;
+      for (const [stat, w] of Object.entries(weights)) {
+        q += getStat(player, stat) * w;
+        tot += w;
       }
-
-      return baseStat;
+      // la media del jugador aporta un poco de "nivel general" a todo
+      return (q / tot) * 0.85 + getOverall(player) * 0.15;
     };
 
-    const getOverall = (player) => {
-      if (!player) return 50;
-      let ovr = player.overall || 50;
+    const W = {
+      control: { pas: 0.5, giq: 0.3, dri: 0.2 },
+      carry: { dri: 0.55, giq: 0.25, pas: 0.2 },
+      tackle: { def: 0.6, giq: 0.25, aer: 0.15 },
+      pass: { pas: 0.65, giq: 0.35 },
+      shot: { sho: 0.65, giq: 0.2, dri: 0.15 },
+      header: { aer: 0.55, sho: 0.25, giq: 0.2 },
+      gk: { def: 0.45, aer: 0.3, giq: 0.25 },
+      gkAir: { aer: 0.45, def: 0.3, giq: 0.25 },
+    };
 
-      if (player.passive) {
-        const passiveConfig = SKILL_EFFECTS[player.passive];
-        if (passiveConfig && passiveConfig.stats && passiveConfig.stats.overall) {
-          ovr += passiveConfig.stats.overall;
-        }
+    // Elige un jugador con probabilidad proporcional a (calidad^4): el mejor participa más,
+    // pero todos pueden aparecer. bias = bonus por puesto (p. ej. el CF remata más).
+    const pick = (team, weights, positions, bias = {}, exclude = null) => {
+      const cands = positions
+        .map((pos) => ({ pos, card: team[pos] }))
+        .filter((c) => c.card && c.card !== exclude);
+      if (cands.length === 0) return null;
+      const ws = cands.map((c) => Math.pow(quality(c.card, weights) / 50, 4) * (bias[c.pos] || 1));
+      let r = Math.random() * ws.reduce((a, b) => a + b, 0);
+      for (let i = 0; i < cands.length; i++) {
+        if (r < ws[i]) return cands[i];
+        r -= ws[i];
       }
-
-      return ovr;
+      return cands[0];
     };
 
-    const getTeamPower = (team) => {
-      const mid =
-        Math.pow(getStat(team.cm, "pas"), 1.3) * 0.4 +
-        Math.pow(getOverall(team.cm), 1.3) * 0.6;
-
-      const cfAtk =
-        Math.pow(getStat(team.cf, "sho"), 1.4) +
-        Math.pow(getOverall(team.cf), 1.4);
-      const lfAtk =
-        Math.pow(getStat(team.lf, "sho"), 1.2) +
-        Math.pow(getOverall(team.lf), 1.2);
-      const rfAtk =
-        Math.pow(getStat(team.rf, "sho"), 1.2) +
-        Math.pow(getOverall(team.rf), 1.2);
-      const atk = cfAtk * 0.5 + lfAtk * 0.25 + rfAtk * 0.25;
-
-      const def =
-        (Math.pow(getStat(team.lb, "def") + getOverall(team.lb), 1.2) * 0.35 +
-          Math.pow(getStat(team.rb, "def") + getOverall(team.rb), 1.2) * 0.35 +
-          Math.pow(getStat(team.cm, "def") + getOverall(team.cm), 1.2) * 0.3) /
-        2;
-
-      const gkPower = team.gk
-        ? Math.pow(getStat(team.gk, "def"), 1.3) * 0.4 +
-          Math.pow(getStat(team.gk, "aer"), 1.3) * 0.3 +
-          Math.pow(getOverall(team.gk), 1.3) * 0.3
-        : 300;
-
-      return { mid, atk, def, gkPower };
+    // Control del medio campo: decide quién tiene más la pelota
+    const teamControl = (team) => {
+      const parts = [["cm", 0.45], ["lf", 0.12], ["rf", 0.12], ["cf", 0.07], ["lb", 0.12], ["rb", 0.12]];
+      return parts.reduce((s, [pos, w]) => s + quality(team[pos], W.control) * w, 0);
     };
 
-    const selectPlayerByStatAndRating = (team, statName, allowedPos = null) => {
-      const candidates = Object.entries(team)
-        .filter(
-          ([pos, card]) => card && (!allowedPos || allowedPos.includes(pos))
-        )
-        .map(([pos, card]) => {
-          const statVal = getStat(card, statName);
-          const ovrVal = getOverall(card);
+    const homeControl = teamControl(homeTeam);
+    const awayControl = teamControl(awayTeam);
+    const homeChance = sigmoid((homeControl - awayControl) / 17); // probabilidad de que el ataque sea del local
 
-          let baseScore = statVal * 0.6 + ovrVal * 0.4;
-          let weight = Math.pow(baseScore / 10, 2.5);
-
-          if (pos === "cf" && statName === "sho") weight *= 1.8;
-
-          return { card, weight, pos };
-        });
-
-      if (candidates.length === 0) return null;
-
-      const totalWeight = candidates.reduce((sum, c) => sum + c.weight, 0);
-      let random = Math.random() * totalWeight;
-
-      for (const candidate of candidates) {
-        if (random < candidate.weight) return { card: candidate.card, pos: candidate.pos };
-        random -= candidate.weight;
-      }
-      return { card: candidates[0].card, pos: candidates[0].pos };
-    };
-
-    const homePow = getTeamPower(homeTeam);
-    const awayPow = getTeamPower(awayTeam);
     const allEvents = [];
-
-    const homeChance = homePow.mid / (homePow.mid + awayPow.mid);
-
-    let hasUltOccurred = false;
 
     // --- RASTREO DE ESTADÍSTICAS DEL PARTIDO ---
     const matchStats = {
@@ -1044,222 +1083,133 @@ client.on("interactionCreate", async (interaction) => {
       return playerStats.get(key);
     };
 
+    const ATTACK_RATE = 0.26; // ~23 ataques por partido
+
     for (let min = 1; min <= 90; min++) {
-      if (Math.random() < 0.14) {
-        const isHomeAttacking = Math.random() < homeChance;
-        const attackingTeam = isHomeAttacking ? homeTeam : awayTeam;
-        const defendingTeam = isHomeAttacking ? awayTeam : homeTeam;
-        const defStats = isHomeAttacking ? awayPow : homePow;
-        
-        const atkKey = isHomeAttacking ? "home" : "away";
-        const defKey = isHomeAttacking ? "away" : "home";
+      if (Math.random() >= ATTACK_RATE) continue;
 
-        const dribblerObj = selectPlayerByStatAndRating(attackingTeam, "dri", ["cm", "lf", "rf", "cf"]);
-        const dribbler = dribblerObj ? dribblerObj.card : null;
-        const dribblerPos = dribblerObj ? dribblerObj.pos : null;
-        const dribblerUltConfig = dribbler && dribbler.ultimate ? SKILL_EFFECTS[dribbler.ultimate] : null;
-        const ultChanceDribble = (!hasUltOccurred && min > 60) ? 1.0 : 0.60;
+      const isHomeAttacking = Math.random() < homeChance;
+      const attackingTeam = isHomeAttacking ? homeTeam : awayTeam;
+      const defendingTeam = isHomeAttacking ? awayTeam : homeTeam;
+      const atkKey = isHomeAttacking ? "home" : "away";
+      const defKey = isHomeAttacking ? "away" : "home";
 
-        if (
-          isHomeAttacking &&
-          dribbler &&
-          dribbler.ultimate &&
-          dribblerUltConfig &&
-          dribblerUltConfig.type === "dribble" &&
-          dribblerUltConfig.pos.includes(dribblerPos) &&
-          Math.random() < ultChanceDribble
-        ) {
-          hasUltOccurred = true;
-          allEvents.push({
-            minute: min,
-            type: "dribble_event",
-            dribbler: dribbler,
-            dribblerPos: dribblerPos,
-            team: "home"
-          });
-          continue;
+      matchStats[atkKey].passes += 3 + Math.floor(Math.random() * 4);
+
+      // ---------- 1) PROGRESIÓN: el que conduce (DRI) contra el que marca (DEF) ----------
+      const carrierObj = pick(attackingTeam, W.carry, ["cm", "lf", "rf", "cf"], { lf: 1.15, rf: 1.15 });
+      if (!carrierObj) continue;
+      const carrier = carrierObj.card;
+
+      const markerObj = pick(defendingTeam, W.tackle, ["lb", "rb", "cm"], { cm: 1.2 });
+      const marker = markerObj ? markerObj.card : null;
+
+      const carryQ = quality(carrier, W.carry) + rnd(6);
+      const markQ = quality(marker, W.tackle) + rnd(6);
+
+      if (marker && Math.random() > sigmoid((carryQ - markQ) / 16 + 0.3)) {
+        matchStats[defKey].tackles++;
+        const t = getPlayerTracker(marker, markerObj.pos, defKey);
+        if (t) { t.tackles++; t.rating += 0.4; }
+        const emoji = Math.random() < 0.5 ? "🧱" : "🛡️";
+        allEvents.push({ minute: min, text: `\`${min}'\` ${emoji} **${marker.name}**`, type: "defense", team: defKey });
+        continue;
+      }
+      const ct = getPlayerTracker(carrier, carrierObj.pos, atkKey);
+      if (ct) ct.rating += 0.1;
+
+      // ---------- 2) CREACIÓN: pase al rematador; centro (cabezazo) o pase al pie ----------
+      const assistantObj = pick(attackingTeam, W.pass, ["cm", "lf", "rf", "lb", "rb", "cf"], { cm: 1.3 });
+      const assistant = assistantObj ? assistantObj.card : null;
+      const isCross = assistantObj && ["lf", "rf", "lb", "rb"].includes(assistantObj.pos) && Math.random() < 0.4;
+
+      const shooterObj = isCross
+        ? pick(attackingTeam, W.header, ["cf", "lf", "rf", "cm"], { cf: 1.8 }, assistant)
+        : pick(attackingTeam, W.shot, ["cf", "lf", "rf", "cm", "lb", "rb"], { cf: 1.8, lf: 1.2, rf: 1.2, lb: 0.4, rb: 0.4 }, assistant);
+      if (!shooterObj) continue;
+      const shooter = shooterObj.card;
+      const realAssist = assistant && assistant !== shooter ? assistant : null;
+
+
+      // calidad del pase: un buen pasador deja un remate más limpio
+      const passBonus = realAssist ? (quality(realAssist, W.pass) - 75) * 0.2 : -3;
+      let shotQ = quality(shooter, isCross ? W.header : W.shot) + passBonus + rnd(7);
+
+      matchStats[atkKey].shots++;
+
+      // ---------- 3) BLOQUEO del último defensor ----------
+      const blockerObj = pick(defendingTeam, W.tackle, ["lb", "rb", "cm"], {}, marker);
+      const blockQ = quality(blockerObj ? blockerObj.card : null, isCross ? { aer: 0.6, def: 0.4 } : W.tackle) + rnd(6);
+      if (blockerObj && Math.random() < sigmoid((blockQ - shotQ) / 14 - 1.4)) {
+        matchStats[defKey].tackles++;
+        const t = getPlayerTracker(blockerObj.card, blockerObj.pos, defKey);
+        if (t) { t.tackles++; t.rating += 0.3; }
+        allEvents.push({ minute: min, text: `\`${min}'\` 🛡️ **${blockerObj.card.name}**`, type: "defense", team: defKey });
+        continue;
+      }
+
+      // ---------- 4) ¿VA AL ARCO? ----------
+      // precisión contra la defensa rival en conjunto (presión de LB, RB y CM)
+      const defWall = (quality(defendingTeam.lb, W.tackle) + quality(defendingTeam.rb, W.tackle) + quality(defendingTeam.cm, W.tackle)) / 3;
+      if (Math.random() > sigmoid((shotQ - defWall) / 14 - 0.1)) {
+        const st = getPlayerTracker(shooter, shooterObj.pos, atkKey);
+        if (st) st.rating -= 0.1;
+        if (Math.random() < 0.5) {
+          allEvents.push({ minute: min, text: `\`${min}'\` 💨 **${shooter.name}**`, type: "miss", team: atkKey });
         }
+        continue;
+      }
+      matchStats[atkKey].shotsOnTarget++;
 
-        const defenderObj = selectPlayerByStatAndRating(defendingTeam, "def", ["lb", "rb", "cm"]);
-        const defender = defenderObj ? defenderObj.card : null;
-        const defenderPos = defenderObj ? defenderObj.pos : null;
-        const defScore = defender ? getStat(defender, "def") * 0.6 + getOverall(defender) * 0.4 : 30;
+      // ---------- 5) DUELO CON EL PORTERO ----------
+      const gk = defendingTeam.gk;
+      const gkQ = (gk ? quality(gk, isCross ? W.gkAir : W.gk) : 35) + rnd(6);
 
-        if (defender && Math.random() < (defScore / 200)) {
-          const ultConfig = defender.ultimate ? SKILL_EFFECTS[defender.ultimate] : null;
-          const ultChance = (!hasUltOccurred && min > 60) ? 1.0 : 0.60;
-          const isUltActive = defender.ultimate && ultConfig && ultConfig.type === "defense" && ultConfig.pos.includes(defenderPos) && Math.random() < ultChance;
-          let defEmoji = Math.random() < 0.5 ? "🧱" : "🛡️";
-          let ultText = "";
-
-          if (isUltActive) {
-            hasUltOccurred = true;
-            defEmoji = "<a:llamamorada:1545685043354279977>";
-            ultText = `<a:llamamorada:1545685043354279977> **${defender.ultimate}** `;
-          }
-
-          matchStats[defKey].tackles++;
-          const defTrack = getPlayerTracker(defender, defenderPos, defKey);
-          if (defTrack) {
-            defTrack.tackles++;
-            defTrack.rating += 0.4;
-          }
-
-          allEvents.push({
-            minute: min,
-            text: `\`${min}'\` ${defEmoji} ${ultText}**${defender.name}**`,
-            type: "defense",
-            team: isHomeAttacking ? "away" : "home",
-          });
-          continue;
+      if (Math.random() < sigmoid((shotQ - gkQ) / 15 - 0.5)) {
+        const st = getPlayerTracker(shooter, shooterObj.pos, atkKey);
+        if (st) { st.goals++; st.rating += 1.2; }
+        if (realAssist) {
+          const at = getPlayerTracker(realAssist, assistantObj.pos, atkKey);
+          if (at) { at.assists++; at.rating += 0.7; }
         }
-
-        const shooterObj =
-          selectPlayerByStatAndRating(attackingTeam, "sho", [
-            "cf",
-            "lf",
-            "rf",
-            "cm",
-            "lb",
-            "rb",
-          ]) || { card: attackingTeam.cf, pos: "cf" };
-        
-        const shooter = shooterObj ? shooterObj.card : null;
-        const shooterPos = shooterObj ? shooterObj.pos : null;
-        const gk = defendingTeam.gk;
-
-        if (!shooter) continue;
-
-        let assistantObj = selectPlayerByStatAndRating(attackingTeam, "pas", [
-          "cm",
-          "lf",
-          "rf",
-          "lb",
-          "rb",
-        ]);
-        if (assistantObj && assistantObj.card.card_id === shooter.card_id) assistantObj = null;
-
-        const assistant = assistantObj ? assistantObj.card : null;
-        const assistantPos = assistantObj ? assistantObj.pos : null;
-
-        const ultChancePass = (!hasUltOccurred && min > 60) ? 1.0 : 0.65;
-        const ultChanceShoot = (!hasUltOccurred && min > 60) ? 1.0 : 0.65;
-
-        const passUltConfig = assistant && assistant.ultimate ? SKILL_EFFECTS[assistant.ultimate] : null;
-        const isPassUltActive = assistant && assistant.ultimate && passUltConfig && passUltConfig.type === "pass" && passUltConfig.pos.includes(assistantPos) && Math.random() < ultChancePass;
-
-        const shootUltConfig = shooter.ultimate ? SKILL_EFFECTS[shooter.ultimate] : null;
-        const isShooterUlt = shooter.ultimate && shootUltConfig && shootUltConfig.type === "shoot" && shootUltConfig.pos.includes(shooterPos) && Math.random() < ultChanceShoot;
-        
-        if (isPassUltActive || isShooterUlt) {
-          hasUltOccurred = true;
+        if (gk) {
+          const gt = getPlayerTracker(gk, "gk", defKey);
+          if (gt) gt.rating -= 0.3;
         }
-
-        let shooterQuality =
-          getStat(shooter, "sho") * 0.6 + getOverall(shooter) * 0.4;
-        
-        if (isShooterUlt) {
-          shooterQuality += 20;
-        }
-        if (isPassUltActive) {
-          shooterQuality += 15;
-        }
-
-        const shootPower = shooterQuality + (Math.random() * 16 - 8);
-
-        const defensiveBlock = defStats.def / 10 + (Math.random() * 10 - 5);
-        if (shootPower < defensiveBlock - 15) continue;
-
-        matchStats[atkKey].shots++;
-        if (assistant) matchStats[atkKey].passes += 2;
-
-        const gkUltConfig = gk && gk.ultimate ? SKILL_EFFECTS[gk.ultimate] : null;
-        const ultChanceGk = (!hasUltOccurred && min > 60) ? 1.0 : 0.65;
-        const isGkUlt = gk && gk.ultimate && gkUltConfig && gkUltConfig.type === "save" && gkUltConfig.pos.includes("gk") && Math.random() < ultChanceGk;
-        
-        if (isGkUlt) {
-          hasUltOccurred = true;
-        }
-
-        let gkQuality = gk
-          ? getStat(gk, "def") * 0.4 +
-            getStat(gk, "aer") * 0.3 +
-            getOverall(gk) * 0.3
-          : 40;
-
-        if (isGkUlt) {
-          gkQuality += 20;
-        }
-
-        const gkDefense = gkQuality + (Math.random() * 16 - 8);
-
-        if (shootPower > gkDefense) {
-          matchStats[atkKey].shotsOnTarget++;
-          let text = "";
-
-          const shooterTrack = getPlayerTracker(shooter, shooterPos, atkKey);
-          if (shooterTrack) {
-            shooterTrack.goals++;
-            shooterTrack.rating += 1.2;
-          }
-
-          if (assistant) {
-            const assTrack = getPlayerTracker(assistant, assistantPos, atkKey);
-            if (assTrack) {
-              assTrack.assists++;
-              assTrack.rating += 0.7;
-            }
-          }
-
-          if (isShooterUlt) {
-            text = assistant 
-              ? `\`${min}'\` ⚽ <a:llamamorada:1545685043354279977> **${shooter.ultimate}** **${shooter.name}** (${assistant.name})`
-              : `\`${min}'\` ⚽ <a:llamamorada:1545685043354279977> **${shooter.ultimate}** **${shooter.name}**`;
-          } else if (isPassUltActive) {
-            text = `\`${min}'\` ⚽ <a:llamamorada:1545685043354279977> **${assistant.ultimate} To ${shooter.name}** (${assistant.name})`;
-          } else {
-            text = assistant
-              ? `\`${min}'\` ⚽ **${shooter.name}** (${assistant.name})`
-              : `\`${min}'\` ⚽ **${shooter.name}**`;
-          }
-
-          allEvents.push({
-            minute: min,
-            text,
-            type: "goal",
-            team: isHomeAttacking ? "home" : "away",
-          });
-        } else if (gk && Math.random() < 0.6) {
-          matchStats[atkKey].shotsOnTarget++;
-          matchStats[defKey].saves++;
-
-          const gkTrack = getPlayerTracker(gk, "gk", defKey);
-          if (gkTrack) {
-            gkTrack.saves++;
-            gkTrack.rating += 0.5;
-          }
-
-          let text = "";
-          if (isGkUlt) {
-            text = `\`${min}'\` 🧤 <a:llamamorada:1545685043354279977> **${gk.ultimate}** **${gk.name}**`;
-          } else if (isPassUltActive) {
-            text = `\`${min}'\` 🧤 **${gk.name}** Saved the shot after <a:llamamorada:1545685043354279977> **${assistant.ultimate} To ${shooter.name}**`;
-          } else {
-            text = `\`${min}'\` 🧤 **${gk.name}**`;
-          }
-
-          allEvents.push({
-            minute: min,
-            text,
-            type: "save",
-            team: isHomeAttacking ? "away" : "home",
-          });
-        }
+        const head = isCross ? " 🗣️" : "";
+        const text = realAssist
+          ? `\`${min}'\` ⚽ **${shooter.name}** (${realAssist.name})${head}`
+          : `\`${min}'\` ⚽ **${shooter.name}**${head}`;
+        allEvents.push({ minute: min, text, type: "goal", team: atkKey });
+      } else if (gk) {
+        matchStats[defKey].saves++;
+        const gt = getPlayerTracker(gk, "gk", defKey);
+        if (gt) { gt.saves++; gt.rating += 0.5; }
+        const text = `\`${min}'\` 🧤 **${gk.name}**`;
+        allEvents.push({ minute: min, text, type: "save", team: defKey });
       }
     }
 
     let currentHomeGoals = 0;
     let currentAwayGoals = 0;
+    let rewardGiven = 0;
+    let rewardCooldownUntil = null;
+
+    // Paga al que lanzó el partido según el resultado (con cooldown para que no se abuse)
+    const giveMatchReward = () => {
+      const now = Date.now();
+      const last = lastMatchReward.get(homeUser.id) || 0;
+      if (now - last < MATCH_REWARD_COOLDOWN_MS) {
+        rewardCooldownUntil = last + MATCH_REWARD_COOLDOWN_MS;
+        return;
+      }
+      const amount = currentHomeGoals > currentAwayGoals ? MATCH_REWARD.win
+        : currentHomeGoals === currentAwayGoals ? MATCH_REWARD.draw : MATCH_REWARD.loss;
+      db.prepare("INSERT OR IGNORE INTO users (user_id) VALUES (?)").run(homeUser.id);
+      db.prepare("UPDATE users SET coins = coins + ? WHERE user_id = ?").run(amount, homeUser.id);
+      lastMatchReward.set(homeUser.id, now);
+      rewardGiven = amount;
+    };
     const homeHtEvents = [];
     const homeFtEvents = [];
     const awayHtEvents = [];
@@ -1293,12 +1243,18 @@ client.on("interactionCreate", async (interaction) => {
 
       if (isFinished) {
         description += "\n";
+        const coinIcon = "<:moneda:1545283928515022909>";
+        const rewardLine = rewardGiven > 0
+          ? `\n${coinIcon} **${homeUser.username}** earned \`${formatPrice(rewardGiven)}\` coins.`
+          : rewardCooldownUntil
+            ? `\n⏳ Rewards are available again <t:${Math.floor(rewardCooldownUntil / 1000)}:R>.`
+            : "";
         if (currentHomeGoals > currentAwayGoals) {
-          description += `✅ **Result**\nYou won the match! Reward claimed.`;
+          description += `✅ **Result**\nYou won the match!${rewardLine}`;
         } else if (currentHomeGoals === currentAwayGoals) {
-          description += `🤝 **Result**\nDraw! Both teams share points.`;
+          description += `🤝 **Result**\nDraw! Both teams share points.${rewardLine}`;
         } else {
-          description += `❌ **Result**\nYou lost the match, no reward this time.`;
+          description += `❌ **Result**\nYou lost the match.${rewardLine}`;
         }
       }
 
@@ -1347,102 +1303,6 @@ client.on("interactionCreate", async (interaction) => {
           const event = allEvents.shift();
           const isFirstHalf = event.minute <= 45;
 
-          if (event.type === "dribble_event") {
-            const row = new ActionRowBuilder().addComponents(
-              new ButtonBuilder()
-                .setCustomId("dribble_left")
-                .setLabel("Left")
-                .setStyle(ButtonStyle.Primary),
-              new ButtonBuilder()
-                .setCustomId("dribble_center")
-                .setLabel("Center")
-                .setStyle(ButtonStyle.Primary),
-              new ButtonBuilder()
-                .setCustomId("dribble_right")
-                .setLabel("Right")
-                .setStyle(ButtonStyle.Primary)
-            );
-
-            const eventEmbed = new EmbedBuilder()
-              .setTitle("<a:llamaroja:1545925021376061602> Legendary Dribble!")
-              .setColor("#E74C3C")
-              .setDescription(
-                `**${event.dribbler.name}** starts a Legendary Dribble! Which way do you cut?`
-              );
-
-            const msg = await interaction.editReply({
-              embeds: [buildEmbed(`${min}'`, `Live (${min}')`), eventEmbed],
-              components: [row],
-            });
-
-            const directions = ["dribble_left", "dribble_center", "dribble_right"];
-            const cpuChoice = directions[Math.floor(Math.random() * directions.length)];
-
-            try {
-              const filter = (i) => i.user.id === homeUser.id;
-              const confirmation = await msg.awaitMessageComponent({
-                filter,
-                time: 5000,
-              });
-
-              const userChoice = confirmation.customId;
-              await confirmation.deferUpdate().catch(() => {});
-
-              if (userChoice !== cpuChoice) {
-                const shooterObj =
-                  selectPlayerByStatAndRating(homeTeam, "sho", ["cf", "lf", "rf", "cm"]) ||
-                  { card: homeTeam.cf || event.dribbler, pos: "cf" };
-
-                const shooter = shooterObj.card;
-
-                const dribbleText = `\`${min}'\` <a:llamaroja:1545925021376061602> **${event.dribbler.ultimate}** **${event.dribbler.name}** breaks the defender's ankles and assists for an easy goal!`;
-                const goalText = `\`${min}'\` ⚽ **${shooter.name}** (${event.dribbler.name})`;
-
-                currentHomeGoals++;
-
-                // Track Stats del Dribble
-                matchStats.home.shots++;
-                matchStats.home.shotsOnTarget++;
-                matchStats.home.passes += 2;
-
-                const dTrack = getPlayerTracker(event.dribbler, event.dribblerPos, "home");
-                if (dTrack) {
-                  dTrack.assists++;
-                  dTrack.rating += 1.0;
-                }
-
-                const sTrack = getPlayerTracker(shooter, shooterObj.pos, "home");
-                if (sTrack) {
-                  sTrack.goals++;
-                  sTrack.rating += 1.2;
-                }
-
-                if (isFirstHalf) {
-                  homeHtEvents.push(dribbleText);
-                  homeHtEvents.push(goalText);
-                } else {
-                  homeFtEvents.push(dribbleText);
-                  homeFtEvents.push(goalText);
-                }
-              } else {
-                matchStats.away.tackles++;
-                const text = `\`${min}'\` 🛑 **${event.dribbler.name}** attempted a Legendary Dribble but was read and tackled.`;
-                if (isFirstHalf) homeHtEvents.push(text);
-                else homeFtEvents.push(text);
-              }
-            } catch (err) {
-              const text = `\`${min}'\` 🛑 **${event.dribbler.name}** hesitated for too long and lost the opportunity to dribble.`;
-              if (isFirstHalf) homeHtEvents.push(text);
-              else homeFtEvents.push(text);
-            }
-
-            await interaction.editReply({
-              embeds: [buildEmbed(`${min}'`, `Live (${min}')`)],
-              components: [],
-            });
-            continue;
-          }
-
           if (event.team === "home") {
             if (event.type === "goal") currentHomeGoals++;
             if (isFirstHalf) homeHtEvents.push(event.text);
@@ -1463,6 +1323,7 @@ client.on("interactionCreate", async (interaction) => {
         }
 
         if (min === 90) {
+          giveMatchReward();
           // Al terminar el partido se envía el embed del partido junto con el Embed de Estadísticas y MVP
           await interaction.editReply({
             embeds: [buildEmbed("90'", "Final", true), buildStatsEmbed()],
@@ -1478,6 +1339,9 @@ client.on("interactionCreate", async (interaction) => {
       }
     } catch (err) {
       console.error("Error during match simulation:", err);
+    } finally {
+      playersInMatch.delete(homeUser.id);
+      playersInMatch.delete(awayUser.id);
     }
 }
 
@@ -1685,48 +1549,44 @@ client.on("interactionCreate", async (interaction) => {
         user = { user_id: userId, coins: 0, last_claim: 0 };
       }
 
+      const stockList = getShopStock();
+
       if (buyInput) {
         const query = buyInput.trim().toLowerCase();
 
-        const selectedPack = shopPacks.find(
+        const selectedPack = stockList.find(
           (p) => p.id.toLowerCase() === query || p.name.toLowerCase().includes(query)
         );
 
         if (!selectedPack) {
           return interaction.reply({
-            content: `❌ \`${buyInput}\` is not a valid pack. Options: \`mythic\`, \`legendary\`, \`epic\`, \`rare\`, \`common\`.`,
+            content: `❌ \`${buyInput}\` is not available. Options: ${stockList.map((p) => `\`${p.id}\``).join(", ")}.`,
             flags: 64,
           });
         }
 
-        if (user.coins < selectedPack.price) {
+        const result = buyPackTx(userId, selectedPack);
+
+        if (result.error === "soldout") {
           return interaction.reply({
-            content: `❌ Not enough coins. **${selectedPack.name}** costs ${coinIcon} \`${formatPrice(selectedPack.price)}\` and you have ${coinIcon} \`${formatPrice(user.coins)}\`.`,
+            content: `❌ **${selectedPack.name}** is sold out. The shop restocks <t:${Math.floor(((currentRotation() + 1) * SHOP_ROTATION_MS) / 1000)}:R>.`,
             flags: 64,
           });
         }
-
-        let availableCards = db
-          .prepare("SELECT * FROM cards WHERE overall BETWEEN ? AND ?")
-          .all(selectedPack.minOvr, selectedPack.maxOvr);
-
-        if (!availableCards || availableCards.length === 0) {
+        if (result.error === "coins") {
+          return interaction.reply({
+            content: `❌ Not enough coins. **${selectedPack.name}** costs ${coinIcon} \`${formatPrice(selectedPack.price)}\` and you have ${coinIcon} \`${formatPrice(result.coins)}\`.`,
+            flags: 64,
+          });
+        }
+        if (result.error === "nocards") {
           return interaction.reply({
             content: `❌ No cards registered in the database for the range [${selectedPack.minOvr} - ${selectedPack.maxOvr} OVR].`,
             flags: 64,
           });
         }
 
-        const obtainedCard = availableCards[Math.floor(Math.random() * availableCards.length)];
-
-        db.prepare("UPDATE users SET coins = coins - ? WHERE user_id = ?").run(
-          selectedPack.price,
-          userId
-        );
-        db.prepare("INSERT INTO inventory (user_id, card_id) VALUES (?, ?)").run(
-          userId,
-          obtainedCard.card_id
-        );
+        const obtainedCard = result.card;
 
         const cardEmbed = new EmbedBuilder()
           .setTitle(`🎉 You opened a ${selectedPack.name}!`)
@@ -1734,7 +1594,9 @@ client.on("interactionCreate", async (interaction) => {
             `You pulled: **${obtainedCard.name}**!\n\n` +
             `**Position:** \`${obtainedCard.pos}\`\n` +
             `**Overall (OVR):** \`${obtainedCard.overall}\`\n` +
-            `**Market Value:** ${coinIcon} \`${formatPrice(obtainedCard.price)}\``
+            `**Category:** ${getCategoryStars(obtainedCard.category)}\n` +
+            `**Market Value:** ${coinIcon} \`${formatPrice(obtainedCard.price)}\`\n\n` +
+            `${coinIcon} **Balance:** \`${formatPrice(result.coinsLeft)}\` · 📦 **${selectedPack.name} left:** \`${result.stockLeft}\``
           )
           .setColor("#2B2D31");
 
@@ -1760,9 +1622,7 @@ client.on("interactionCreate", async (interaction) => {
         return interaction.reply(replyPayload);
       }
 
-      const nextHour = new Date();
-      nextHour.setHours(nextHour.getHours() + 1, 0, 0, 0);
-      const nextHourUnix = Math.floor(nextHour.getTime() / 1000);
+      const nextHourUnix = Math.floor(((currentRotation() + 1) * SHOP_ROTATION_MS) / 1000);
 
       let descriptionText =
         `Welcome to the RLS Shop\n` +
@@ -1771,10 +1631,11 @@ client.on("interactionCreate", async (interaction) => {
         `${coinIcon} **Balance:** \`${formatPrice(user.coins)}\`\n\n` +
         `**Item List**\n`;
 
-      shopPacks.forEach((pack) => {
+      stockList.forEach((pack) => {
+        const stockText = pack.stock > 0 ? `📦 Stock: \`${pack.stock}\`` : "❌ **SOLD OUT**";
         descriptionText +=
           `${pack.icon} **${pack.name}** [\`${pack.minOvr} - ${pack.maxOvr} OVR\`] - **${formatPrice(pack.price)}** ${coinIcon}\n` +
-          `> ${pack.description}\n\n`;
+          `> ${pack.description} · ${stockText}\n\n`;
       });
 
       const embed = new EmbedBuilder()
@@ -1863,7 +1724,6 @@ client.on("interactionCreate", async (interaction) => {
       const userId = interaction.user.id;
       const playerNameInput = interaction.options.getString("player").trim();
       const monedaIcon = "<:moneda:1545283928515022909>";
-      const habilities = "<:estrella:1545228638822203412>";
 
       const userCopies = db
         .prepare(
@@ -1885,9 +1745,15 @@ client.on("interactionCreate", async (interaction) => {
 
       const baseCard = userCopies[0];
 
+      // la carta nueva sale entre +1 y +6 de media; si no hay, la siguiente media que exista
       let targetCards = db
-        .prepare("SELECT * FROM cards WHERE overall > ? ORDER BY overall ASC")
-        .all(baseCard.overall);
+        .prepare("SELECT * FROM cards WHERE overall > ? AND overall <= ? ORDER BY overall ASC")
+        .all(baseCard.overall, baseCard.overall + 6);
+      if (!targetCards || targetCards.length === 0) {
+        targetCards = db
+          .prepare("SELECT * FROM cards WHERE overall = (SELECT MIN(overall) FROM cards WHERE overall > ?)")
+          .all(baseCard.overall);
+      }
 
       if (!targetCards || targetCards.length === 0) {
         targetCards = db
@@ -1921,8 +1787,6 @@ client.on("interactionCreate", async (interaction) => {
           { name: "OVR", value: `\`${newCard.overall}\``, inline: true },
           { name: "Rarity", value: `\`${newCard.rarity ? newCard.rarity.toUpperCase() : "N/A"}\``, inline: true },
           { name: "Category", value: `${categoryStarsDisplay}`, inline: true },
-          { name: `${habilities}Passive`, value: `\`${newCard.passive || "None"}\``, inline: false },
-          { name: `${habilities}Ultimate`, value: `\`${newCard.ultimate || "None"}\``, inline: false },
           {
             name: "Market Value",
             value: `${monedaIcon} \`${formatPrice(newCard.price)}\``,

@@ -3,7 +3,10 @@ const path = require('path');
 const fs = require('fs');
 
 // Inicializar base de datos SQLite
-const db = new Database(path.join(__dirname, 'bot_futbol.db'));
+// En Railway la base va en el volumen (DB_PATH=/data/bot_futbol.db); en tu PC queda junto al bot.
+const dbPath = process.env.DB_PATH || path.join(__dirname, 'bot_futbol.db');
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+const db = new Database(dbPath);
 
 // Habilitar claves foráneas
 db.pragma('foreign_keys = ON');
@@ -17,7 +20,7 @@ db.exec(`
     )
 `);
 
-// 2. Tabla de Cartas de Jugadores (Con pasivas y ultimates)
+// 2. Tabla de Cartas de Jugadores
 db.exec(`
     CREATE TABLE IF NOT EXISTS cards (
         card_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -33,19 +36,17 @@ db.exec(`
         giq INTEGER NOT NULL,
         aer INTEGER NOT NULL,
         price INTEGER NOT NULL,
-        image_url TEXT,
-        passive TEXT DEFAULT NULL,
-        ultimate TEXT DEFAULT NULL
+        image_url TEXT
     )
 `);
 
-// Migración automática por si la base de datos ya existía
-try {
-  db.exec(`ALTER TABLE cards ADD COLUMN passive TEXT DEFAULT NULL;`);
-} catch (e) {}
-try {
-  db.exec(`ALTER TABLE cards ADD COLUMN ultimate TEXT DEFAULT NULL;`);
-} catch (e) {}
+
+// Limpieza: las columnas passive y ultimate ya no se usan; si la base vieja las tiene, se borran
+for (const col of ['passive', 'ultimate']) {
+  try {
+    db.exec(`ALTER TABLE cards DROP COLUMN ${col};`);
+  } catch (e) {}
+}
 
 // 3. Tabla de Inventario
 db.exec(`
@@ -90,15 +91,13 @@ if (checkCards.count === 0) {
         const cardsData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
 
         const insertCard = db.prepare(`
-            INSERT INTO cards (name, pos, overall, rarity, category, sho, pas, dri, def, giq, aer, price, image_url, passive, ultimate)
-            VALUES (@name, @pos, @overall, @rarity, @category, @sho, @pas, @dri, @def, @giq, @aer, @price, @image_url, @passive, @ultimate)
+            INSERT INTO cards (name, pos, overall, rarity, category, sho, pas, dri, def, giq, aer, price, image_url)
+            VALUES (@name, @pos, @overall, @rarity, @category, @sho, @pas, @dri, @def, @giq, @aer, @price, @image_url)
         `);
 
         const insertMany = db.transaction((cards) => {
             for (const card of cards) {
                 card.category = card.category !== undefined ? card.category : 3;
-                card.passive = card.passive !== undefined ? card.passive : null;
-                card.ultimate = card.ultimate !== undefined ? card.ultimate : null;
                 insertCard.run(card);
             }
         });

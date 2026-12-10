@@ -1,2 +1,4 @@
 node_modules/
 .env
+bot_futbol.db
+*.db-journal

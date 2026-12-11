@@ -81,32 +81,40 @@ db.exec(`
     )
 `);
 
-// Cargar cartas iniciales desde el JSON si la tabla está vacía
-const checkCards = db.prepare('SELECT COUNT(*) AS count FROM cards').get();
+// Sincronizar cartas con cards.json en cada arranque:
+// - las cartas nuevas del JSON se agregan (sin borrar usuarios ni inventarios)
+// - las que ya existen (mismo nombre) se actualizan con las stats del JSON
+const jsonPath = path.join(__dirname, 'cards.json');
 
-if (checkCards.count === 0) {
-    const jsonPath = path.join(__dirname, 'cards.json');
+if (fs.existsSync(jsonPath)) {
+    const cardsData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
 
-    if (fs.existsSync(jsonPath)) {
-        const cardsData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+    const findCard = db.prepare('SELECT card_id FROM cards WHERE name = ?');
+    const insertCard = db.prepare(`
+        INSERT INTO cards (name, pos, overall, rarity, category, sho, pas, dri, def, giq, aer, price, image_url)
+        VALUES (@name, @pos, @overall, @rarity, @category, @sho, @pas, @dri, @def, @giq, @aer, @price, @image_url)
+    `);
+    const updateCard = db.prepare(`
+        UPDATE cards SET pos = @pos, overall = @overall, rarity = @rarity, category = @category,
+            sho = @sho, pas = @pas, dri = @dri, def = @def, giq = @giq, aer = @aer, price = @price, image_url = @image_url
+        WHERE card_id = @card_id
+    `);
 
-        const insertCard = db.prepare(`
-            INSERT INTO cards (name, pos, overall, rarity, category, sho, pas, dri, def, giq, aer, price, image_url)
-            VALUES (@name, @pos, @overall, @rarity, @category, @sho, @pas, @dri, @def, @giq, @aer, @price, @image_url)
-        `);
+    const sync = db.transaction((cards) => {
+        let added = 0, updated = 0;
+        for (const card of cards) {
+            card.category = card.category !== undefined ? card.category : 3;
+            const row = findCard.get(card.name);
+            if (row) { updateCard.run({ ...card, card_id: row.card_id }); updated++; }
+            else { insertCard.run(card); added++; }
+        }
+        return { added, updated };
+    });
 
-        const insertMany = db.transaction((cards) => {
-            for (const card of cards) {
-                card.category = card.category !== undefined ? card.category : 3;
-                insertCard.run(card);
-            }
-        });
-
-        insertMany(cardsData);
-        console.log(`🌱 Se registraron ${cardsData.length} cartas desde cards.json exitosamente.`);
-    } else {
-        console.warn('⚠️ No se encontró el archivo cards.json para cargar las cartas iniciales.');
-    }
+    const { added, updated } = sync(cardsData);
+    console.log(`🌱 Cartas sincronizadas con cards.json: ${added} nuevas, ${updated} actualizadas.`);
+} else {
+    console.warn('⚠️ No se encontró el archivo cards.json para cargar las cartas.');
 }
 
 module.exports = db;
